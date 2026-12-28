@@ -14,5 +14,19 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      const addGivingCheckoutLink = () => {
+        if (window.location.pathname !== "/giving") return
+        const main = document.querySelector("#root main")
+        if (!main || main.querySelector("[data-paystack-giving-link]")) return
+        const section = document.createElement("section")
+        section.dataset.paystackGivingLink = "true"
+        section.className = "mx-auto max-w-5xl px-4 sm:px-6 pb-12"
+        section.innerHTML = '<div class="rounded-xl border border-border bg-card p-6 sm:p-8"><p class="text-xs uppercase tracking-widest text-gold mb-2">Secure online giving</p><p class="text-muted-foreground mb-5">Give by card or supported online payment through Paystack.</p><a href="/giving/checkout" class="inline-flex h-11 items-center justify-center rounded-md bg-gold px-6 text-sm font-semibold text-gold-foreground hover:opacity-90">Give online with Paystack</a></div>'
+        main.append(section)
+      }
+      new MutationObserver(addGivingCheckoutLink).observe(document.getElementById("root"), { childList: true, subtree: true })
+      addGivingCheckoutLink()
+    </script>
   </body>
 </html>

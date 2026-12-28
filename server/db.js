@@ -18,6 +18,7 @@ const seed = {
   audio: [],
   books: [],
   orders: [],
+  donations: [],
   gallery: [],
 }
 

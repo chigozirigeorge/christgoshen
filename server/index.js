@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { ENV_FILE_EXISTS } from "./env.js"
 import { customAlphabet } from "nanoid"
 import { getAll, insert, remove, findById, update } from "./db.js"
-import { initializePaystack, verifyPaystack, isPaystackEnabled } from "./payments.js"
+import { getPaystackMode, initializePaystack, verifyPaystack, isPaystackEnabled } from "./payments.js"
 import {
   createEbookDownloadUrl,
   getAllowedAdminEmails,
@@ -34,6 +34,7 @@ app.use(cors())
 app.put("/api/bookstore/books/:id/ebook", express.raw({ type: "application/pdf", limit: "50mb" }))
 app.use(express.json())
 app.get("/admin-ebooks", (_req, res) => res.sendFile(path.join(__dirname, "admin-ebooks.html")))
+app.get(["/giving/checkout", "/giving/success"], (_req, res) => res.sendFile(path.join(__dirname, "giving.html")))
 app.get("/setup-guide", (_req, res) => res.type("text/markdown").sendFile(path.join(__dirname, "PRODUCTION-SETUP.md")))
 
 const PORT = process.env.PORT || 4173
@@ -97,6 +98,74 @@ app.post("/api/auth/refresh", async (req, res) => {
 
 app.get("/api/auth/me", requireAuth, (req, res) => {
   res.json({ user: { email: req.adminUser.email, name: req.adminUser.user_metadata?.full_name || req.adminUser.email, role: "admin" } })
+})
+
+const isRealPaystackKey = () => isPaystackEnabled()
+const publicSiteUrl = (req) => (process.env.PUBLIC_SITE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "")
+const isRealMailConfig = () => Boolean(
+  process.env.SMTP_HOST && !/\.{2,}|REPLACE_ME|YOUR_|example\.com/i.test(process.env.SMTP_HOST) &&
+  process.env.SMTP_USER && !/\.{2,}|REPLACE_ME|YOUR_/i.test(process.env.SMTP_USER) &&
+  process.env.SMTP_PASS && !/\.{2,}|REPLACE_ME|YOUR_/i.test(process.env.SMTP_PASS)
+)
+
+// ---------- Giving: start online contribution ----------
+app.post("/api/giving/checkout", async (req, res) => {
+  const { amount, email, name, category } = req.body || {}
+  const amountNaira = Number(amount)
+  if (!Number.isSafeInteger(amountNaira) || amountNaira < 100 || amountNaira > 100000000) {
+    return res.status(400).json({ error: "Enter a valid contribution amount of at least ₦100." })
+  }
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "Enter a valid email address for your payment receipt." })
+  }
+  if (name != null && typeof name !== "string") return res.status(400).json({ error: "Name must be text." })
+  if (!isRealPaystackKey()) return res.status(503).json({ error: "Online giving is not enabled yet. Configure a real Paystack secret key." })
+  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Giving is unavailable until Supabase order storage is configured." })
+
+  const donation = {
+    id: nanoid(),
+    name: String(name || "").trim().slice(0, 120),
+    email: email.trim().toLowerCase(),
+    category: ["tithe", "offering", "seed", "building", "other"].includes(category) ? category : "offering",
+    amount: Math.round(amountNaira),
+    currency: process.env.PAYSTACK_CURRENCY || "NGN",
+    status: "pending",
+    reference: `cg-give-${nanoid(12)}`,
+    createdAt: new Date().toISOString(),
+  }
+
+  try {
+    const payment = await initializePaystack({
+      email: donation.email,
+      amountKobo: donation.amount * 100,
+      reference: donation.reference,
+      metadata: { donationId: donation.id, category: donation.category, donorName: donation.name },
+      callbackUrl: `${publicSiteUrl(req)}/giving/success`,
+    })
+    await insert("donations", donation)
+    return res.status(201).json({ authorizationUrl: payment.authorization_url, reference: donation.reference })
+  } catch (error) {
+    return res.status(502).json({ error: error.message })
+  }
+})
+
+app.get("/api/giving/verify/:reference", async (req, res) => {
+  const donations = await getAll("donations")
+  const donation = donations.find((item) => item.reference === req.params.reference)
+  if (!donation) return res.status(404).json({ error: "Contribution not found." })
+  if (donation.status === "success") return res.json({ status: "success", donation: { amount: donation.amount, currency: donation.currency, category: donation.category } })
+  if (donation.status === "cancelled") return res.status(409).json({ error: "This contribution was cancelled and cannot be verified." })
+  if (!isRealPaystackKey()) return res.status(503).json({ error: "Paystack is not configured." })
+  try {
+    const payment = await verifyPaystack(donation.reference)
+    if (payment.status !== "success" || payment.reference !== donation.reference || payment.amount !== donation.amount * 100 || payment.currency !== donation.currency) {
+      return res.status(402).json({ error: "Payment has not been confirmed." })
+    }
+    await update("donations", donation.id, { status: "success", paidAt: new Date().toISOString() })
+    res.json({ status: "success", donation: { amount: donation.amount, currency: donation.currency, category: donation.category } })
+  } catch (error) {
+    res.status(502).json({ error: error.message })
+  }
 })
 
 // ---------- Audio (sermons) ----------
@@ -275,10 +344,13 @@ app.post("/api/bookstore/orders", async (req, res) => {
     state,
   } = req.body || {}
 
-  if (!bookId || !customerName || !customerEmail || !deliveryType) {
+  if (!bookId || typeof customerName !== "string" || !customerName.trim() || typeof customerEmail !== "string" || !deliveryType) {
     return res.status(400).json({
       error: "bookId, customerName, customerEmail, and deliveryType are required.",
     })
+  }
+  if (customerName.trim().length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail.trim())) {
+    return res.status(400).json({ error: "Enter a valid customer name and email address." })
   }
 
   if (!["email", "delivery"].includes(deliveryType)) {
@@ -289,9 +361,9 @@ app.post("/api/bookstore/orders", async (req, res) => {
   if (!book) return res.status(404).json({ error: "Book not found." })
 
   if (!Number.isFinite(Number(book.price)) || Number(book.price) <= 0) return res.status(409).json({ error: "This book has an invalid price and cannot be purchased." })
-  if (!/^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(process.env.PAYSTACK_SECRET_KEY || "")) return res.status(503).json({ error: "Online payments are unavailable. Configure a real Paystack secret key before accepting orders." })
+  if (!isRealPaystackKey()) return res.status(503).json({ error: "Online payments are unavailable. Configure a real Paystack secret key before accepting orders." })
   if (!isSupabaseConfigured()) return res.status(503).json({ error: "Order storage is unavailable. Supabase must be configured before accepting orders." })
-  if (!process.env.SMTP_HOST || /\.{2,}|REPLACE_ME|YOUR_|example\.com/i.test(process.env.SMTP_HOST) || !process.env.SMTP_USER || /\.{2,}|REPLACE_ME|YOUR_/i.test(process.env.SMTP_USER) || !process.env.SMTP_PASS || /\.{2,}|REPLACE_ME|YOUR_/i.test(process.env.SMTP_PASS)) {
+  if (!isRealMailConfig()) {
     return res.status(503).json({ error: "Email delivery is unavailable. Configure SMTP before accepting ebook orders." })
   }
   if (deliveryType === "email" && !book.ebookPath) return res.status(409).json({ error: "This ebook is not available yet. Please try again later." })
@@ -312,9 +384,9 @@ app.post("/api/bookstore/orders", async (req, res) => {
     bookId: book.id,
     bookTitle: book.title,
     price: book.price,
-    customerName,
-    customerEmail,
-    customerPhone: customerPhone || "",
+    customerName: customerName.trim(),
+    customerEmail: customerEmail.trim().toLowerCase(),
+    customerPhone: typeof customerPhone === "string" ? customerPhone.trim().slice(0, 40) : "",
     deliveryType,
     address: address || "",
     city: city || "",
@@ -328,26 +400,25 @@ app.post("/api/bookstore/orders", async (req, res) => {
 
   await insert("orders", order)
 
-  if (isPaystackEnabled()) {
-    try {
-      const payment = await initializePaystack({
-        email: customerEmail,
-        amountKobo: Math.round(book.price * 100),
-        reference: paymentRef,
-        metadata: { orderId: order.id, bookId: book.id, deliveryType },
-      })
-      return res.status(201).json({
-        order,
-        payment: {
-          provider: "paystack",
-          authorizationUrl: payment.authorization_url,
-          reference: payment.reference,
-        },
-      })
-    } catch (err) {
-      await update("orders", order.id, { status: "cancelled" })
-      return res.status(502).json({ error: err.message })
-    }
+  try {
+    const payment = await initializePaystack({
+      email: customerEmail,
+      amountKobo: Math.round(book.price * 100),
+      reference: paymentRef,
+      metadata: { orderId: order.id, bookId: book.id, deliveryType },
+      callbackUrl: `${publicSiteUrl(req)}/bookstore/success`,
+    })
+    return res.status(201).json({
+      order,
+      payment: {
+        provider: "paystack",
+        authorizationUrl: payment.authorization_url,
+        reference: payment.reference,
+      },
+    })
+  } catch (err) {
+    await update("orders", order.id, { status: "cancelled" })
+    return res.status(502).json({ error: err.message })
   }
 })
 
@@ -369,7 +440,7 @@ app.get("/api/bookstore/orders/verify/:reference", async (req, res) => {
     }
   }
 
-  if (!/^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(process.env.PAYSTACK_SECRET_KEY || "")) {
+  if (!isRealPaystackKey()) {
     return res.status(400).json({ error: "Paystack is not configured." })
   }
 
@@ -390,22 +461,15 @@ app.get("/api/health", (_req, res) => res.json({ ok: true }))
 app.get("/api/readiness", (_req, res) => {
   const supabaseConfig = getSupabaseConfigStatus()
   const isPlaceholder = (value) => !value || /\.{2,}|REPLACE_ME|YOUR_|example\.com|yoursite\.com/i.test(value)
-  const paystackConfigured = /^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(process.env.PAYSTACK_SECRET_KEY || "")
-  const emailConfigured = Boolean(
-    process.env.SMTP_HOST &&
-      !isPlaceholder(process.env.SMTP_HOST) &&
-      process.env.SMTP_USER &&
-      !isPlaceholder(process.env.SMTP_USER) &&
-      process.env.SMTP_PASS &&
-      !isPlaceholder(process.env.SMTP_PASS)
-  )
+  const paystackConfigured = isRealPaystackKey()
+  const emailConfigured = isRealMailConfig()
   const missing = []
   if (!supabaseConfig.url) missing.push("Set SUPABASE_URL to the project URL (https://<project-ref>.supabase.co) in server/.env.")
   if (!supabaseConfig.keyTypesRecognized) missing.push("Copy the actual Supabase Publishable and Secret API keys from Project Settings → API Keys. Replace sample, example, or unrelated key values.")
   else if (!supabaseConfig.publishableKey || !supabaseConfig.secretKey) missing.push("Use the Supabase Publishable key for SUPABASE_ANON_KEY and the Secret key for SUPABASE_SERVICE_ROLE_KEY. The server can detect and swap them if they are reversed.")
   if (supabaseConfig.keysWereReversed) missing.push("The Supabase publishable and secret keys were reversed in .env; the server has temporarily corrected them, but swap the two values in server/.env.")
   if (!getAllowedAdminEmails().length) missing.push("Set ADMIN_EMAILS to the email address of your Supabase Auth admin user.")
-  if (!paystackConfigured) missing.push("Set a real Paystack test/live secret key (not sk_live_...) before accepting purchases.")
+  if (!paystackConfigured) missing.push("Set a real PAYSTACK_TEST_SECRET_KEY or PAYSTACK_LIVE_SECRET_KEY (or PAYSTACK_SECRET_KEY) before accepting payments.")
   if (!emailConfigured) missing.push("Replace SMTP_HOST, SMTP_USER, and SMTP_PASS placeholders with a real SMTP account to deliver order emails.")
   if (!ENV_FILE_EXISTS) missing.push("Create server/.env by copying server/.env.example and replacing the placeholders.")
   const checks = {
@@ -416,7 +480,7 @@ app.get("/api/readiness", (_req, res) => {
     adminAllowlist: getAllowedAdminEmails().length > 0,
   }
   const ready = Object.values(checks).every(Boolean)
-  res.status(ready ? 200 : 503).json({ ready, checks, supabaseConfig, missing, localJsonMode: !hasSupabaseSettings() })
+  res.status(ready ? 200 : 503).json({ ready, checks, supabaseConfig, paystackMode: getPaystackMode(), missing, localJsonMode: !hasSupabaseSettings() })
 })
 
 // Serve the website and API on one origin. The only frontend available here is
@@ -428,7 +492,13 @@ app.get("/assets/:filename", (req, res, next) => {
   try {
     const source = readFileSync(assetPath, "utf8")
     res.set("Content-Type", "text/javascript; charset=utf-8")
-    res.send(source.replace("var $n=`http://localhost:8787`", "var $n=``"))
+    const appBundle = source
+      .replace("var $n=`http://localhost:8787`", "var $n=``")
+      .replace("_.useState(`admin@christgoshen.org`),[o,s]=_.useState(`demo1234`)", "_.useState(``),[o,s]=_.useState(``)")
+      .replace("Sign in to manage sermons and gallery", "Sign in to manage site content and bookstore")
+      .replace("Demo mode.", "Secure sign-in.")
+      .replace("Credentials are pre-filled below. Real authentication can be wired when ready.", "Use the email and password configured for your Supabase admin account.")
+    res.send(appBundle)
   } catch {
     next()
   }

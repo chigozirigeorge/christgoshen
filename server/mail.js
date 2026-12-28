@@ -14,6 +14,16 @@ const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "admin@christgoshen.org"
 
 let transporter = null
 
+function escapeHtml(value = "") {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[char])
+}
+
 async function getTransporter() {
   if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS) throw new Error("Email delivery is not configured. Set SMTP_HOST, SMTP_USER, and SMTP_PASS.")
   if (transporter) return transporter
@@ -37,6 +47,9 @@ async function sendMail({ to, subject, html, text }) {
 
 export async function sendEbookDelivery(order, book) {
   const subject = `Your ebook: ${book.title}`
+  const customerName = escapeHtml(order.customerName)
+  const title = escapeHtml(book.title)
+  const downloadUrl = escapeHtml(book.ebookUrl)
   const text = [
     `Hello ${order.customerName},`,
     "",
@@ -51,9 +64,9 @@ export async function sendEbookDelivery(order, book) {
   ].join("\n")
 
   const html = `
-    <p>Hello ${order.customerName},</p>
-    <p>Thank you for your purchase of <strong>${book.title}</strong> from Christ Goshen Bookstore.</p>
-    <p><a href="${book.ebookUrl}">Click here to download your ebook</a></p>
+    <p>Hello ${customerName},</p>
+    <p>Thank you for your purchase of <strong>${title}</strong> from Christ Goshen Bookstore.</p>
+    <p><a href="${downloadUrl}">Click here to download your ebook</a></p>
     <p>If you have any issues, contact the church office.</p>
     <p>Blessings,<br/>Christ Goshen City Assembly</p>
   `
