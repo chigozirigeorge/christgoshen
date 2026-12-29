@@ -14,10 +14,12 @@ import {
   getSupabaseConfigStatus,
   hasSupabaseSettings,
   isSupabaseConfigured,
+  removeBookCover,
   removeEbook,
   redeemOneTimeEbookDownloadToken,
   refreshAdminSession,
   signInAdmin,
+  uploadBookCover,
   uploadEbook,
   verifyAdminToken,
 } from "./supabase.js"
@@ -109,8 +111,8 @@ const configuredSiteOrigin = () => (process.env.PUBLIC_SITE_URL || `http://local
 
 function publicBook(book) {
   if (!book) return book
-  const { ebookUrl, ebookPath, ebookFilename, ...publicDetails } = book
-  return { ...publicDetails, hasEbook: Boolean(ebookPath) }
+  const { ebookUrl, ebookPath, ebookFilename, coverPath, ...publicDetails } = book
+  return { ...publicDetails, hasEbook: Boolean(ebookPath), hasCover: Boolean(book.coverUrl) }
 }
 
 async function requireAuth(req, res, next) {
@@ -421,6 +423,7 @@ app.delete("/api/bookstore/books/:id", requireAuth, async (req, res) => {
   const book = await findById("books", req.params.id)
   if (!book) return res.status(404).json({ error: "Book not found." })
   if (book.ebookPath) await removeEbook(book.ebookPath)
+  if (book.coverPath) await removeBookCover(book.coverPath)
   await remove("books", req.params.id)
   res.status(204).end()
 })

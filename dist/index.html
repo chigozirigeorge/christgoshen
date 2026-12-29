@@ -138,6 +138,70 @@
               })
             }
 
+            const coverInput = document.createElement("input")
+            coverInput.type = "file"
+            coverInput.accept = "image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            coverInput.setAttribute("aria-label", `Choose cover image for ${book.title}`)
+            const coverUpload = document.createElement("button")
+            coverUpload.type = "button"
+            coverUpload.textContent = book.hasCover ? "Replace cover" : "Upload cover"
+            coverUpload.disabled = true
+            coverInput.addEventListener("change", () => { coverUpload.disabled = !coverInput.files?.length })
+            coverUpload.addEventListener("click", async () => {
+              const file = coverInput.files?.[0]
+              if (!file) return
+              const allowed = ["image/jpeg", "image/png", "image/webp"]
+              if (!allowed.includes(file.type)) {
+                showMessage("Please choose a JPG, PNG, or WebP cover image.", "error")
+                return
+              }
+              coverUpload.disabled = true
+              coverUpload.textContent = "Uploading cover…"
+              try {
+                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover`, {
+                  method: "PUT",
+                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": file.type, "X-File-Name": file.name },
+                  body: file,
+                })
+                const data = await result.json().catch(() => ({}))
+                if (!result.ok) throw new Error(data.error || `Cover upload failed (${result.status}).`)
+                showMessage(`Cover uploaded for “${book.title}”. It will display on the storefront only.`, "success")
+                coverInput.value = ""
+                book.hasCover = true
+                coverUpload.textContent = "Replace cover"
+              } catch (error) {
+                showMessage(error.message, "error")
+                coverUpload.textContent = book.hasCover ? "Replace cover" : "Upload cover"
+                coverUpload.disabled = !coverInput.files?.length
+              }
+            })
+
+            const deleteCover = document.createElement("button")
+            deleteCover.type = "button"
+            deleteCover.className = "secondary"
+            deleteCover.textContent = "Delete cover"
+            deleteCover.disabled = !book.hasCover
+            deleteCover.addEventListener("click", async () => {
+              if (!window.confirm(`Delete the cover image for “${book.title}”?`)) return
+              const password = window.prompt("Enter your admin password to confirm cover deletion:")
+              if (password === null) return
+              try {
+                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover`, {
+                  method: "DELETE",
+                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "application/json" },
+                  body: JSON.stringify({ password })
+                })
+                const data = await result.json().catch(() => ({}))
+                if (!result.ok) throw new Error(data.error || `Cover deletion failed (${result.status}).`)
+                book.hasCover = false
+                deleteCover.disabled = true
+                coverUpload.textContent = "Upload cover"
+                showMessage(`Cover deleted for “${book.title}”.`, "success")
+              } catch (error) {
+                showMessage(error.message, "error")
+              }
+            })
+
             const deleteListing = document.createElement("button")
             deleteListing.type = "button"
             deleteListing.className = "secondary"
@@ -163,6 +227,7 @@
 
             controls.append(input, upload)
             if (deletePdf) controls.append(deletePdf)
+            controls.append(coverInput, coverUpload, deleteCover)
             controls.append(deleteListing)
             row.append(details, controls)
             booksRoot.append(row)

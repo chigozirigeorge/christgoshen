@@ -44,6 +44,12 @@ cd server
 npm run ebook:upload -- <book-id> /absolute/path/to/book.pdf
 ```
 
+## Cover images
+
+In `/admin`, open **Bookstore**, choose **Upload / manage PDFs**, then use **Upload cover** or **Replace cover** for a listing. Cover images may be JPG, PNG, or WebP and are limited to 10 MB. Covers are displayed publicly on the storefront and are not attached to ebook delivery emails.
+
+The cover bucket is `book-covers` and is configured by `supabase-setup.sql`. Deleting a cover or the full listing requires the admin password.
+
 ## Configure Paystack webhooks
 
 In the Paystack Dashboard, open **Settings → API Keys & Webhooks**, enable webhooks, and set:

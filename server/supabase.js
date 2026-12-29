@@ -9,6 +9,7 @@ const keysWereReversed = configuredAnonKey?.startsWith("sb_secret_") && configur
 const SUPABASE_ANON_KEY = keysWereReversed ? configuredServiceKey : configuredAnonKey
 const SUPABASE_SERVICE_ROLE_KEY = keysWereReversed ? configuredAnonKey : configuredServiceKey
 const EBOOK_BUCKET = process.env.SUPABASE_EBOOK_BUCKET || "ebooks"
+const COVER_BUCKET = process.env.SUPABASE_COVER_BUCKET || "book-covers"
 
 export function getAllowedAdminEmails() {
   return (process.env.ADMIN_EMAILS || process.env.ADMIN_EMAIL || "")
@@ -216,4 +217,25 @@ export async function patchRecord(collection, id, patch) {
 
 export async function deleteRecord(collection, id) {
   await request(`/rest/v1/${encodeURIComponent(collection)}?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" })
+}
+
+export async function uploadBookCover(bookId, filename, bytes, contentType) {
+  const extension = contentType === "image/jpeg" ? ".jpg" : contentType === "image/png" ? ".png" : ".webp"
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || `cover${extension}`
+  const objectPath = `${bookId}/${Date.now()}-${safeName}`
+  await request(`/storage/v1/object/${encodeURIComponent(COVER_BUCKET)}/${objectPath.split("/").map(encodeURIComponent).join("/")}`, {
+    method: "POST",
+    body: bytes,
+    headers: { "Content-Type": contentType, "x-upsert": "false" },
+  })
+  const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${encodeURIComponent(COVER_BUCKET)}/${objectPath.split("/").map(encodeURIComponent).join("/")}`
+  return { path: objectPath, filename: safeName, url: publicUrl }
+}
+
+export async function removeBookCover(objectPath) {
+  if (!objectPath) return
+  await request(`/storage/v1/object/${encodeURIComponent(COVER_BUCKET)}`, {
+    method: "DELETE",
+    body: { prefixes: [objectPath] },
+  })
 }

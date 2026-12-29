@@ -78,3 +78,7 @@ create index if not exists ebook_download_tokens_expiry_idx
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('ebooks', 'ebooks', false, 52428800, array['application/pdf'])
 on conflict (id) do update set public = false, file_size_limit = 52428800, allowed_mime_types = array['application/pdf'];
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('book-covers', 'book-covers', true, 10485760, array['image/jpeg','image/png','image/webp'])
+on conflict (id) do update set public = true, file_size_limit = 10485760, allowed_mime_types = array['image/jpeg','image/png','image/webp'];
