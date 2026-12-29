@@ -32,6 +32,31 @@
       uploadStyle.textContent = `.ebook-upload-backdrop{position:fixed;inset:0;z-index:1000;background:#000a;display:grid;place-items:center;padding:20px}.ebook-upload-dialog{width:min(720px,100%);max-height:85vh;overflow:auto;background:#01012e;color:#f4f4f5;border:1px solid #1e3a8a;border-radius:16px;padding:24px;box-shadow:0 24px 80px #0008;font-family:Inter,system-ui,sans-serif}.ebook-upload-dialog h2{font-family:Fraunces,Georgia,serif;font-size:26px;margin:0 0 8px}.ebook-upload-dialog p{color:#9ca3af;font-size:14px;line-height:1.55}.ebook-upload-row{display:grid;grid-template-columns:1fr;gap:12px;padding:16px 0;border-top:1px solid #1e3a8a}.ebook-upload-row strong{display:block}.ebook-upload-row small{color:#9ca3af}.ebook-upload-row input{display:block;max-width:100%;margin:6px 0;color:#d1d5db}.ebook-upload-dialog button{border:1px solid #eab308;border-radius:8px;padding:9px 14px;background:#eab308;color:#111827;font-weight:650;cursor:pointer}.ebook-upload-dialog button.secondary{background:transparent;color:#eab308}.ebook-upload-dialog button:disabled{opacity:.55;cursor:wait}.ebook-upload-message{margin:12px 0;padding:10px 12px;border-radius:8px;background:#0f172a;color:#e5e7eb}.ebook-upload-message.error{background:#3a201e;color:#ffc1b8}.ebook-upload-message.success{background:#12352f;color:#b9efc8}.ebook-upload-header{display:flex;justify-content:space-between;align-items:start;gap:16px}.ebook-upload-empty{padding:18px;border:1px dashed #1e3a8a;border-radius:10px}@media(min-width:640px){.ebook-upload-row{grid-template-columns:1fr 1.3fr;align-items:center}}`
       document.head.append(uploadStyle)
 
+      async function compressCoverImage(file) {
+        const imageBitmap = await createImageBitmap(file)
+        const maxDimension = 1600
+        const scale = Math.min(1, maxDimension / Math.max(imageBitmap.width, imageBitmap.height))
+        const canvas = document.createElement("canvas")
+        canvas.width = Math.max(1, Math.round(imageBitmap.width * scale))
+        canvas.height = Math.max(1, Math.round(imageBitmap.height * scale))
+        const context = canvas.getContext("2d", { alpha: false })
+        context.fillStyle = "#ffffff"
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.drawImage(imageBitmap, 0, 0, canvas.width, canvas.height)
+        imageBitmap.close()
+
+        let quality = 0.82
+        let blob = null
+        while (quality >= 0.45) {
+          blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality))
+          if (blob && blob.size <= 2 * 1024 * 1024) break
+          quality -= 0.12
+        }
+        if (!blob) throw new Error("The browser could not prepare the cover image.")
+        if (blob.size > 2 * 1024 * 1024) throw new Error("The cover is still too large after compression. Choose a smaller image.")
+        return { blob, filename: file.name.replace(/\.(jpe?g|png|webp)$/i, "") + "-cover.jpg" }
+      }
+
       document.addEventListener("click", async (event) => {
         const trigger = event.target instanceof Element ? event.target.closest('a[data-inline-ebook-upload="true"]') : null
         if (!trigger || window.location.pathname !== "/admin") return
@@ -156,12 +181,13 @@
                 return
               }
               coverUpload.disabled = true
-              coverUpload.textContent = "Uploading cover…"
+              coverUpload.textContent = "Compressing and uploading cover…"
               try {
+                const compressed = await compressCoverImage(file)
                 const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover`, {
                   method: "PUT",
-                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": file.type, "X-File-Name": file.name },
-                  body: file,
+                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "image/jpeg", "X-File-Name": compressed.filename },
+                  body: compressed.blob,
                 })
                 const data = await result.json().catch(() => ({}))
                 if (!result.ok) throw new Error(data.error || `Cover upload failed (${result.status}).`)
