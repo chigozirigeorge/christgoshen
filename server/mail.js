@@ -10,7 +10,7 @@ const SMTP_PORT = Number(process.env.SMTP_PORT || 587)
 const SMTP_USER = process.env.SMTP_USER
 const SMTP_PASS = process.env.SMTP_PASS
 const MAIL_FROM = process.env.MAIL_FROM || "Christ Goshen <noreply@christgoshen.org>"
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "admin@christgoshen.org"
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || (process.env.ADMIN_EMAILS || "").split(",")[0].trim() || "admin@christgoshen.org"
 
 let transporter = null
 
@@ -88,14 +88,55 @@ export async function sendPhysicalOrderConfirmation(order, book) {
   ].join("\n")
 
   const html = `
-    <p>Hello ${order.customerName},</p>
-    <p>Your order for <strong>${book.title}</strong> has been received.</p>
-    <p><strong>Delivery address:</strong><br/>${order.address}<br/>${order.city}, ${order.state}</p>
+    <p>Hello ${escapeHtml(order.customerName)},</p>
+    <p>Your order for <strong>${escapeHtml(book.title)}</strong> has been received.</p>
+    <p><strong>Delivery address:</strong><br/>${escapeHtml(order.address)}<br/>${escapeHtml(order.city)}, ${escapeHtml(order.state)}</p>
     <p>Our team will process your order and contact you when it ships.</p>
     <p>Christ Goshen City Assembly</p>
   `
 
   return sendMail({ to: order.customerEmail, subject, html, text })
+}
+
+export async function sendDonationReceipt(donation) {
+  const amount = `₦${Number(donation.amount).toLocaleString("en-NG")}`
+  const category = escapeHtml(donation.category)
+  const subject = `Giving receipt — ${amount}`
+  const text = [
+    `Hello ${donation.name || "Partner"},`,
+    "",
+    `Thank you for your ${donation.category} contribution of ${amount} to Christ Goshen City Assembly.`,
+    `Payment reference: ${donation.reference}`,
+    "",
+    "May the Lord bless and multiply your seed.",
+    "Christ Goshen City Assembly",
+  ].join("\n")
+  const html = `
+    <p>Hello ${escapeHtml(donation.name || "Partner")},</p>
+    <p>Thank you for your <strong>${category}</strong> contribution of <strong>${amount}</strong> to Christ Goshen City Assembly.</p>
+    <p>Payment reference: <strong>${escapeHtml(donation.reference)}</strong></p>
+    <p>May the Lord bless and multiply your seed.</p>
+    <p>Christ Goshen City Assembly</p>
+  `
+  return sendMail({ to: donation.email, subject, html, text })
+}
+
+export async function notifyAdminNewDonation(donation) {
+  const amount = `₦${Number(donation.amount).toLocaleString("en-NG")}`
+  const text = [
+    `New confirmed donation ${donation.id}`,
+    `Name: ${donation.name || "Not provided"}`,
+    `Email: ${donation.email}`,
+    `Category: ${donation.category}`,
+    `Amount: ${amount}`,
+    `Reference: ${donation.reference}`,
+  ].join("\n")
+  return sendMail({
+    to: ADMIN_EMAIL,
+    subject: `New donation: ${amount}`,
+    text,
+    html: `<pre>${escapeHtml(text)}</pre>`,
+  })
 }
 
 export async function notifyAdminNewOrder(order, book) {
@@ -113,5 +154,5 @@ export async function notifyAdminNewOrder(order, book) {
     .filter(Boolean)
     .join("\n")
 
-  return sendMail({ to: ADMIN_EMAIL, subject, text, html: `<pre>${text}</pre>` })
+  return sendMail({ to: ADMIN_EMAIL, subject, text, html: `<pre>${escapeHtml(text)}</pre>` })
 }

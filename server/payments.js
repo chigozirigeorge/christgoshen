@@ -1,4 +1,5 @@
 import "./env.js"
+import { createHmac, timingSafeEqual } from "node:crypto"
 
 const isValidPaystackSecret = (key) => /^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(key || "")
 const PAYSTACK_SECRET = [
@@ -14,6 +15,14 @@ export function isPaystackEnabled() {
 export function getPaystackMode() {
   if (!isPaystackEnabled()) return "not_configured"
   return PAYSTACK_SECRET.startsWith("sk_test_") ? "test" : "live"
+}
+
+export function isValidPaystackWebhook(rawBody, signature) {
+  if (!PAYSTACK_SECRET || !signature || !Buffer.isBuffer(rawBody)) return false
+  const expected = createHmac("sha512", PAYSTACK_SECRET).update(rawBody).digest("hex")
+  const supplied = Buffer.from(signature, "hex")
+  const digest = Buffer.from(expected, "hex")
+  return supplied.length === digest.length && timingSafeEqual(supplied, digest)
 }
 
 export async function initializePaystack({ email, amountKobo, reference, metadata, callbackUrl }) {
@@ -50,7 +59,7 @@ export async function verifyPaystack(reference) {
     throw new Error("Paystack is not configured.")
   }
 
-  const res = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
+  const res = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
     headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` },
   })
 

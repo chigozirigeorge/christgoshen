@@ -27,6 +27,150 @@
       }
       new MutationObserver(addGivingCheckoutLink).observe(document.getElementById("root"), { childList: true, subtree: true })
       addGivingCheckoutLink()
+
+      const uploadStyle = document.createElement("style")
+      uploadStyle.textContent = `.ebook-upload-backdrop{position:fixed;inset:0;z-index:1000;background:#000a;display:grid;place-items:center;padding:20px}.ebook-upload-dialog{width:min(720px,100%);max-height:85vh;overflow:auto;background:#01012e;color:#f4f4f5;border:1px solid #1e3a8a;border-radius:16px;padding:24px;box-shadow:0 24px 80px #0008;font-family:Inter,system-ui,sans-serif}.ebook-upload-dialog h2{font-family:Fraunces,Georgia,serif;font-size:26px;margin:0 0 8px}.ebook-upload-dialog p{color:#9ca3af;font-size:14px;line-height:1.55}.ebook-upload-row{display:grid;grid-template-columns:1fr;gap:12px;padding:16px 0;border-top:1px solid #1e3a8a}.ebook-upload-row strong{display:block}.ebook-upload-row small{color:#9ca3af}.ebook-upload-row input{display:block;max-width:100%;margin:6px 0;color:#d1d5db}.ebook-upload-dialog button{border:1px solid #eab308;border-radius:8px;padding:9px 14px;background:#eab308;color:#111827;font-weight:650;cursor:pointer}.ebook-upload-dialog button.secondary{background:transparent;color:#eab308}.ebook-upload-dialog button:disabled{opacity:.55;cursor:wait}.ebook-upload-message{margin:12px 0;padding:10px 12px;border-radius:8px;background:#0f172a;color:#e5e7eb}.ebook-upload-message.error{background:#3a201e;color:#ffc1b8}.ebook-upload-message.success{background:#12352f;color:#b9efc8}.ebook-upload-header{display:flex;justify-content:space-between;align-items:start;gap:16px}.ebook-upload-empty{padding:18px;border:1px dashed #1e3a8a;border-radius:10px}@media(min-width:640px){.ebook-upload-row{grid-template-columns:1fr 1.3fr;align-items:center}}`
+      document.head.append(uploadStyle)
+
+      document.addEventListener("click", async (event) => {
+        const trigger = event.target instanceof Element ? event.target.closest('a[data-inline-ebook-upload="true"]') : null
+        if (!trigger || window.location.pathname !== "/admin") return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+
+        const backdrop = document.createElement("div")
+        backdrop.className = "ebook-upload-backdrop"
+        backdrop.innerHTML = '<section class="ebook-upload-dialog" role="dialog" aria-modal="true" aria-labelledby="ebook-upload-title"><div class="ebook-upload-header"><div><h2 id="ebook-upload-title">Upload / manage ebook PDFs</h2><p>Select an ebook listing and upload its PDF directly to private Supabase Storage. Customers do not receive a public file URL.</p></div><button class="secondary" type="button" data-close>Close</button></div><div class="ebook-upload-message" role="status" aria-live="polite">Loading books…</div><div data-books></div></section>'
+        document.body.append(backdrop)
+        document.body.style.overflow = "hidden"
+        const dialog = backdrop.querySelector(".ebook-upload-dialog")
+        const message = backdrop.querySelector(".ebook-upload-message")
+        const booksRoot = backdrop.querySelector("[data-books]")
+        const close = () => { backdrop.remove(); document.body.style.overflow = "" }
+        backdrop.querySelector("[data-close]").addEventListener("click", close)
+        backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close() })
+        dialog.addEventListener("keydown", (e) => { if (e.key === "Escape") close() })
+        const showMessage = (text, type = "") => { message.textContent = text; message.className = `ebook-upload-message ${type}` }
+
+        try {
+          const response = await fetch("/api/bookstore/books")
+          const books = await response.json()
+          if (!response.ok) throw new Error(books.error || "Could not load book listings.")
+          const eligibleBooks = books.filter((book) => book.format !== "physical")
+          if (!eligibleBooks.length) {
+            booksRoot.innerHTML = '<div class="ebook-upload-empty"><p>No ebook listings yet. Close this panel, choose <strong>Add book</strong> in the Bookstore tab, select Ebook only or Ebook &amp; Print, and save it first.</p></div>'
+            showMessage("Create an ebook listing first, then reopen this uploader.")
+            return
+          }
+          showMessage("Choose a PDF for the book. Uploading a new file replaces the current ebook file.")
+          for (const book of eligibleBooks) {
+            const row = document.createElement("div")
+            row.className = "ebook-upload-row"
+            const details = document.createElement("div")
+            const title = document.createElement("strong")
+            title.textContent = book.title
+            const meta = document.createElement("small")
+            meta.textContent = `${book.author || "No author"} · ₦${Number(book.price).toLocaleString("en-NG")} · ${book.hasEbook ? "PDF uploaded" : "No PDF uploaded"}`
+            details.append(title, meta)
+            const controls = document.createElement("div")
+            const input = document.createElement("input")
+            input.type = "file"
+            input.accept = "application/pdf,.pdf"
+            input.setAttribute("aria-label", `Choose PDF for ${book.title}`)
+            const upload = document.createElement("button")
+            upload.type = "button"
+            upload.textContent = book.hasEbook ? "Replace PDF" : "Upload PDF"
+            upload.disabled = true
+            input.addEventListener("change", () => { upload.disabled = !input.files?.length })
+            upload.addEventListener("click", async () => {
+              const file = input.files?.[0]
+              if (!file) return
+              if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
+                showMessage("Please choose a PDF file.", "error")
+                return
+              }
+              upload.disabled = true
+              upload.textContent = "Uploading…"
+              try {
+                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/ebook`, {
+                  method: "PUT",
+                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "application/pdf", "X-File-Name": file.name },
+                  body: file,
+                })
+                const data = await result.json().catch(() => ({}))
+                if (!result.ok) throw new Error(data.error || `Upload failed (${result.status}).`)
+                showMessage(`PDF uploaded for “${book.title}”. Ebook checkout is now available.`, "success")
+                input.value = ""
+                meta.textContent = `${book.author || "No author"} · ₦${Number(book.price).toLocaleString("en-NG")} · PDF uploaded`
+                upload.textContent = "Replace PDF"
+              } catch (error) {
+                showMessage(error.message, "error")
+                upload.textContent = book.hasEbook ? "Replace PDF" : "Upload PDF"
+                upload.disabled = !input.files?.length
+              }
+            })
+
+            const deletePdf = book.hasEbook ? document.createElement("button") : null
+            if (deletePdf) {
+              deletePdf.type = "button"
+              deletePdf.className = "secondary"
+              deletePdf.textContent = "Delete PDF"
+              deletePdf.addEventListener("click", async () => {
+                if (!window.confirm(`Delete the PDF attached to “${book.title}”?`)) return
+                const password = window.prompt("Enter your admin password to confirm PDF deletion:")
+                if (password === null) return
+                try {
+                  const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/ebook`, {
+                    method: "DELETE",
+                    headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "application/json" },
+                    body: JSON.stringify({ password })
+                  })
+                  const data = await result.json().catch(() => ({}))
+                  if (!result.ok) throw new Error(data.error || `Deletion failed (${result.status}).`)
+                  showMessage(`PDF deleted for “${book.title}”.`, "success")
+                  meta.textContent = `${book.author || "No author"} · ₦${Number(book.price).toLocaleString("en-NG")} · No PDF uploaded`
+                  book.hasEbook = false
+                  deletePdf.remove()
+                  upload.textContent = "Upload PDF"
+                } catch (error) {
+                  showMessage(error.message, "error")
+                }
+              })
+            }
+
+            const deleteListing = document.createElement("button")
+            deleteListing.type = "button"
+            deleteListing.className = "secondary"
+            deleteListing.textContent = "Delete listing"
+            deleteListing.addEventListener("click", async () => {
+              if (!window.confirm(`Delete “${book.title}” and its PDF? This cannot be undone.`)) return
+              const password = window.prompt("Enter your admin password to confirm listing deletion:")
+              if (password === null) return
+              try {
+                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}`, {
+                  method: "DELETE",
+                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "application/json" },
+                  body: JSON.stringify({ password })
+                })
+                const data = await result.json().catch(() => ({}))
+                if (!result.ok) throw new Error(data.error || `Deletion failed (${result.status}).`)
+                row.remove()
+                showMessage(`Listing “${book.title}” deleted.`, "success")
+              } catch (error) {
+                showMessage(error.message, "error")
+              }
+            })
+
+            controls.append(input, upload)
+            if (deletePdf) controls.append(deletePdf)
+            controls.append(deleteListing)
+            row.append(details, controls)
+            booksRoot.append(row)
+          }
+        } catch (error) {
+          showMessage(error.message, "error")
+        }
+      }, true)
     </script>
   </body>
 </html>

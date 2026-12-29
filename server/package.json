@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node index.js",
-    "migrate:supabase": "node migrate-json-to-supabase.js"
+    "migrate:supabase": "node migrate-json-to-supabase.js",
+    "ebook:upload": "node upload-ebook-pdf.js"
   },
   "keywords": [],
   "author": "",

@@ -1,12 +1,12 @@
 # Ebook sales setup
 
-The Express server serves the website, API, and standalone bookstore manager from the same origin (port 4173 locally).
+The Express server serves the website, API, admin portal, and ebook uploader from the same origin (port 4173 locally).
 
 ## What is needed before a real book sale
 
 - A fresh **Paystack test Secret Key** from Paystack Dashboard → **Settings → API Keys & Webhooks**. Add it locally as `PAYSTACK_TEST_SECRET_KEY` in `server/.env`. The previously exposed live key has been removed; revoke it in Paystack and do not reuse it.
-- The real PDF file for each ebook, plus its title, author, description, price in NGN, format, and optional cover image. Sign in at `/admin-ebooks`, create the listing, then upload the PDF. An ebook listing cannot be bought until its PDF is uploaded.
-- A working transactional SMTP account (host, port, username, app password, and verified sender address) so a verified purchase can email the signed download link. Put these values only in `server/.env`.
+- The real PDF file for each ebook, plus its title, author, description, price in NGN, format, and optional cover image. Sign in at `/admin`, open **Bookstore**, create the listing, then use **Upload / manage PDFs** in that same tab. An ebook listing cannot be bought until its PDF is uploaded.
+- A working transactional SMTP account (host, port, username, app password, and verified sender address) so a verified purchase can email the one-time download link. Put these values only in `server/.env`.
 - Supabase project URL and server keys, and the SQL tables/bucket below. Keep the Supabase Secret key server-only.
 - For deployment, a public HTTPS domain in `PUBLIC_SITE_URL` so Paystack returns to the site's `/bookstore/success` page.
 
@@ -14,7 +14,7 @@ Do not send payment keys, SMTP passwords, or Supabase Secret keys in chat. Enter
 
 ## 1. Configure Supabase
 
-1. In Supabase, open **SQL Editor**, paste and run `supabase-setup.sql`.
+1. In Supabase, open **SQL Editor**, paste and run the current `supabase-setup.sql`. It creates the private ebook bucket, order tables, and one-time download token table/function. Re-run it after pulling updates so the token table/function exists.
 2. In **Authentication → Users**, invite/create an admin user with an email and password.
 	- Creating the Auth user is separate from the storefront's customer accounts. There is no customer registration flow in this site; the admin user is only for managing books.
 3. Copy `.env.example` to `.env` in this folder and fill in the project URL, anon/publishable key, server-only service-role key, and the admin user's exact email in `ADMIN_EMAILS`.
@@ -33,12 +33,28 @@ The API readiness endpoint reports missing categories without returning credenti
 
 ## 3. Start and upload books
 
-Run `npm start` from this folder, then open the website at `http://localhost:4173`. Open `http://localhost:4173/admin-ebooks` to manage books. Sign in with the Supabase Auth admin user. Add a title, price, description, and format; select the PDF to upload. To replace a PDF later, choose **Replace PDF**. Uploads are restricted to PDF files and stored in the private `ebooks` bucket. Storefront responses never include the private object path; fulfillment emails use a time-limited signed URL. The public **Giving** navigation item opens the Paystack giving form; it records donations separately from bookstore orders and verifies payment server-side.
+Run `npm start` from this folder, then open the website at `http://localhost:4173`. Sign in at `/admin`, open **Bookstore**, and create the book listing without a download URL. Use **Upload / manage PDFs** in that same Bookstore tab to select the PDF; this opens an inline upload panel and does not leave `/admin`. To replace a PDF later, choose **Replace PDF** there. Uploads are restricted to PDF files and stored in the private `ebooks` bucket. After verified payment, the buyer receives a unique single-use link. Redeeming it atomically consumes the token and redirects to a 120-second signed URL for the private PDF. The public **Giving** navigation item opens the Paystack giving form; it records donations separately from bookstore orders and verifies payment server-side.
 
 After uploading, verify `/api/bookstore/books` reports `hasEbook: true` for that book. Make a real low-value end-to-end payment test before advertising sales.
+
+For a PDF already stored on the server machine, you can upload it from the terminal instead:
+
+```sh
+cd server
+npm run ebook:upload -- <book-id> /absolute/path/to/book.pdf
+```
+
+## Configure Paystack webhooks
+
+In the Paystack Dashboard, open **Settings → API Keys & Webhooks**, enable webhooks, and set:
+
+- Local testing: use a secure tunnel URL such as `https://example.ngrok.app/api/paystack/webhook`
+- Production: `https://your-domain.com/api/paystack/webhook`
+
+The server validates the `x-paystack-signature` HMAC with the configured Paystack Secret Key. Webhooks automatically verify and reconcile successful bookstore orders and donations, fulfill paid ebook orders, send confirmation emails, and retry fulfillment safely.
 
 ## 4. Production deployment
 
 Deploy the Node server and static website together behind HTTPS as one origin, configure the environment variables in the hosting provider (not only local `.env`), and test same-origin callbacks at `https://your-domain/bookstore/success` and `https://your-domain/giving/success`. The frontend API uses same-origin requests. Use test-mode Paystack credentials and test email delivery first; switch to live credentials only after payment verification, failed-payment, giving, and email-delivery/retry tests pass.
 
-The existing workspace contains only compiled files under `dist/`, not the original React/Vite source. The existing React admin portal cannot be rebuilt/updated from this workspace; `/admin-ebooks` is the provided standalone uploader page.
+The existing workspace contains only compiled files under `dist/`, not the original React/Vite source. The server adapts the built admin bundle to add the upload panel while preserving the original site theme.

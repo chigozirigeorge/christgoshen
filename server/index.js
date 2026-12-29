@@ -6,14 +6,16 @@ import { fileURLToPath } from "node:url"
 import { ENV_FILE_EXISTS } from "./env.js"
 import { customAlphabet } from "nanoid"
 import { getAll, insert, remove, findById, update } from "./db.js"
-import { getPaystackMode, initializePaystack, verifyPaystack, isPaystackEnabled } from "./payments.js"
+import { getPaystackMode, initializePaystack, verifyPaystack, isPaystackEnabled, isValidPaystackWebhook } from "./payments.js"
 import {
   createEbookDownloadUrl,
+  createOneTimeEbookDownloadToken,
   getAllowedAdminEmails,
   getSupabaseConfigStatus,
   hasSupabaseSettings,
   isSupabaseConfigured,
   removeEbook,
+  redeemOneTimeEbookDownloadToken,
   refreshAdminSession,
   signInAdmin,
   uploadEbook,
@@ -22,6 +24,8 @@ import {
 import {
   sendEbookDelivery,
   sendPhysicalOrderConfirmation,
+  sendDonationReceipt,
+  notifyAdminNewDonation,
   notifyAdminNewOrder,
 } from "./mail.js"
 
@@ -32,12 +36,76 @@ const DIST_DIR = path.resolve(__dirname, "../dist")
 const app = express()
 app.use(cors())
 app.put("/api/bookstore/books/:id/ebook", express.raw({ type: "application/pdf", limit: "50mb" }))
+app.post("/api/paystack/webhook", express.raw({ type: "application/json", limit: "1mb" }), async (req, res) => {
+  const signature = req.get("x-paystack-signature")
+  if (!isValidPaystackWebhook(req.body, signature)) {
+    return res.status(401).json({ error: "Invalid Paystack signature." })
+  }
+
+  let event
+  try {
+    event = JSON.parse(req.body.toString("utf8"))
+  } catch {
+    return res.status(400).json({ error: "Invalid webhook payload." })
+  }
+
+  if (event.event !== "charge.success") return res.status(200).json({ received: true })
+
+  const data = event.data || {}
+  const reference = data.reference
+  if (!reference) return res.status(400).json({ error: "Missing payment reference." })
+
+  try {
+    const payment = await verifyPaystack(reference)
+    if (payment.status !== "success" || payment.reference !== reference) {
+      return res.status(200).json({ received: true, reconciled: false })
+    }
+
+    const orders = await getAll("orders")
+    const order = orders.find((item) => item.paymentRef === reference)
+    if (order) {
+      const expectedAmount = Math.round(order.price * 100)
+      const expectedCurrency = process.env.PAYSTACK_CURRENCY || "NGN"
+      if (payment.amount === expectedAmount && payment.currency === expectedCurrency) {
+        await markOrderPaid(order.id, reference)
+      }
+      return res.status(200).json({ received: true, reconciled: true })
+    }
+
+    const donations = await getAll("donations")
+    const donation = donations.find((item) => item.reference === reference)
+    if (donation) {
+      const expectedAmount = donation.amount * 100
+      const expectedCurrency = donation.currency || process.env.PAYSTACK_CURRENCY || "NGN"
+      if (payment.amount === expectedAmount && payment.currency === expectedCurrency) {
+        await markDonationPaid(donation.id)
+      }
+      return res.status(200).json({ received: true, reconciled: true })
+    }
+
+    return res.status(200).json({ received: true, reconciled: false })
+  } catch (error) {
+    console.error("Paystack webhook reconciliation failed:", error)
+    return res.status(502).json({ error: "Webhook received but reconciliation failed." })
+  }
+})
 app.use(express.json())
-app.get("/admin-ebooks", (_req, res) => res.sendFile(path.join(__dirname, "admin-ebooks.html")))
+app.get("/admin-ebooks", (_req, res) => res.redirect(302, "/admin"))
 app.get(["/giving/checkout", "/giving/success"], (_req, res) => res.sendFile(path.join(__dirname, "giving.html")))
 app.get("/setup-guide", (_req, res) => res.type("text/markdown").sendFile(path.join(__dirname, "PRODUCTION-SETUP.md")))
+app.get("/download/ebook/:token", async (req, res) => {
+  try {
+    const objectPath = await redeemOneTimeEbookDownloadToken(req.params.token)
+    if (!objectPath) return res.status(410).type("text/plain").send("This ebook link has expired or has already been used. Contact the bookstore for help.")
+    const signedUrl = await createEbookDownloadUrl(objectPath, 120)
+    res.redirect(302, signedUrl)
+  } catch (error) {
+    res.status(503).type("text/plain").send(`The ebook download is temporarily unavailable: ${error.message}`)
+  }
+})
 
 const PORT = process.env.PORT || 4173
+const configuredSiteOrigin = () => (process.env.PUBLIC_SITE_URL || `http://localhost:${PORT}`).replace(/\/$/, "")
 
 function publicBook(book) {
   if (!book) return book
@@ -100,6 +168,57 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
   res.json({ user: { email: req.adminUser.email, name: req.adminUser.user_metadata?.full_name || req.adminUser.email, role: "admin" } })
 })
 
+app.post("/api/admin/verify-password", requireAuth, async (req, res) => {
+  const password = typeof req.body?.password === "string" ? req.body.password : ""
+  if (!password) return res.status(400).json({ error: "Password is required." })
+  try {
+    await signInAdmin(req.adminUser.email, password)
+    res.json({ confirmed: true })
+  } catch (error) {
+    res.status(401).json({ error: "Password confirmation failed." })
+  }
+})
+
+async function confirmAdminPassword(req, res) {
+  const password = typeof req.body?.password === "string" ? req.body.password : ""
+  if (!password) {
+    res.status(400).json({ error: "Enter your admin password to confirm this deletion." })
+    return false
+  }
+  try {
+    await signInAdmin(req.adminUser.email, password)
+    return true
+  } catch {
+    res.status(401).json({ error: "Password confirmation failed. Nothing was deleted." })
+    return false
+  }
+}
+
+async function markDonationPaid(donationId) {
+  let donation = await findById("donations", donationId)
+  if (!donation) return null
+  if (donation.status !== "success") {
+    donation = await update("donations", donationId, {
+      status: "success",
+      paidAt: new Date().toISOString(),
+    })
+  }
+
+  if (!donation.receiptSentAt) {
+    try {
+      await sendDonationReceipt(donation)
+      await notifyAdminNewDonation(donation)
+      donation = await update("donations", donationId, {
+        receiptSentAt: new Date().toISOString(),
+      })
+    } catch (error) {
+      console.error("Donation confirmation email failed:", error)
+    }
+  }
+
+  return donation
+}
+
 const isRealPaystackKey = () => isPaystackEnabled()
 const publicSiteUrl = (req) => (process.env.PUBLIC_SITE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "")
 const isRealMailConfig = () => Boolean(
@@ -153,7 +272,10 @@ app.get("/api/giving/verify/:reference", async (req, res) => {
   const donations = await getAll("donations")
   const donation = donations.find((item) => item.reference === req.params.reference)
   if (!donation) return res.status(404).json({ error: "Contribution not found." })
-  if (donation.status === "success") return res.json({ status: "success", donation: { amount: donation.amount, currency: donation.currency, category: donation.category } })
+  if (donation.status === "success") {
+    await markDonationPaid(donation.id)
+    return res.json({ status: "success", donation: { amount: donation.amount, currency: donation.currency, category: donation.category } })
+  }
   if (donation.status === "cancelled") return res.status(409).json({ error: "This contribution was cancelled and cannot be verified." })
   if (!isRealPaystackKey()) return res.status(503).json({ error: "Paystack is not configured." })
   try {
@@ -161,7 +283,7 @@ app.get("/api/giving/verify/:reference", async (req, res) => {
     if (payment.status !== "success" || payment.reference !== donation.reference || payment.amount !== donation.amount * 100 || payment.currency !== donation.currency) {
       return res.status(402).json({ error: "Payment has not been confirmed." })
     }
-    await update("donations", donation.id, { status: "success", paidAt: new Date().toISOString() })
+    await markDonationPaid(donation.id)
     res.json({ status: "success", donation: { amount: donation.amount, currency: donation.currency, category: donation.category } })
   } catch (error) {
     res.status(502).json({ error: error.message })
@@ -267,8 +389,12 @@ app.put("/api/bookstore/books/:id/ebook", requireAuth, async (req, res) => {
   }
   const book = await findById("books", req.params.id)
   if (!book) return res.status(404).json({ error: "Book not found." })
+  if (book.format === "physical") return res.status(409).json({ error: "This listing is print-only and cannot have an ebook PDF." })
   try {
     const stored = await uploadEbook(book.id, req.get("x-file-name") || `${book.id}.pdf`, req.body)
+    if (book.ebookPath && book.ebookPath !== stored.path) {
+      await removeEbook(book.ebookPath)
+    }
     const updated = await update("books", book.id, { ebookPath: stored.path, ebookFilename: stored.filename, ebookUrl: "" })
     res.json(publicBook(updated))
   } catch (error) {
@@ -276,7 +402,22 @@ app.put("/api/bookstore/books/:id/ebook", requireAuth, async (req, res) => {
   }
 })
 
+app.delete("/api/bookstore/books/:id/ebook", requireAuth, async (req, res) => {
+  if (!(await confirmAdminPassword(req, res))) return
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+  if (!book.ebookPath) return res.status(404).json({ error: "This book has no PDF to delete." })
+  try {
+    await removeEbook(book.ebookPath)
+    await update("books", book.id, { ebookPath: "", ebookFilename: "", ebookUrl: "" })
+    res.status(204).end()
+  } catch (error) {
+    res.status(502).json({ error: error.message })
+  }
+})
+
 app.delete("/api/bookstore/books/:id", requireAuth, async (req, res) => {
+  if (!(await confirmAdminPassword(req, res))) return
   const book = await findById("books", req.params.id)
   if (!book) return res.status(404).json({ error: "Book not found." })
   if (book.ebookPath) await removeEbook(book.ebookPath)
@@ -288,13 +429,18 @@ app.delete("/api/bookstore/books/:id", requireAuth, async (req, res) => {
 async function fulfillOrder(orderId) {
   const order = await findById("orders", orderId)
   if (!order || order.status === "fulfilled") return order
+  if (order.status !== "paid") {
+    throw new Error("The order has not been confirmed as paid. The PDF was not sent.")
+  }
 
   const book = await findById("books", order.bookId)
   if (!book) return order
 
   if (order.deliveryType === "email") {
     if (!book.ebookPath) throw new Error("This book does not have an ebook file uploaded.")
-    await sendEbookDelivery(order, { ...book, ebookUrl: await createEbookDownloadUrl(book.ebookPath) })
+    const token = await createOneTimeEbookDownloadToken(order.id, book.ebookPath)
+    const ebookUrl = `${configuredSiteOrigin()}/download/ebook/${token}`
+    await sendEbookDelivery(order, { ...book, ebookUrl })
   } else {
     await sendPhysicalOrderConfirmation(order, book)
   }
@@ -498,6 +644,15 @@ app.get("/assets/:filename", (req, res, next) => {
       .replace("Sign in to manage sermons and gallery", "Sign in to manage site content and bookstore")
       .replace("Demo mode.", "Secure sign-in.")
       .replace("Credentials are pre-filled below. Real authentication can be wired when ready.", "Use the email and password configured for your Supabase admin account.")
+      .replace(
+        "(0,N.jsxs)(`div`,{className:`flex items-center justify-between mb-5`,children:[(0,N.jsx)(`h2`,{className:`font-display text-lg`,children:`Books`}),(0,N.jsx)(mu,{onAdded:e=>c(t=>[e,...t])})]})",
+        "(0,N.jsxs)(`div`,{className:`flex flex-wrap items-center justify-between gap-3 mb-5`,children:[(0,N.jsx)(`h2`,{className:`font-display text-lg`,children:`Books`}),(0,N.jsxs)(`div`,{className:`flex items-center gap-2`,children:[(0,N.jsx)(`a`,{href:`/admin-ebooks`,className:`inline-flex h-9 items-center rounded-md border border-gold/60 px-3 text-xs font-medium text-gold hover:bg-gold/10`,children:`Upload / manage PDFs`}),(0,N.jsx)(mu,{onAdded:e=>c(t=>[e,...t])})]})]})"
+      )
+      .replace("href:`/admin-ebooks`,className:", "href:`/admin-ebooks`,\"data-inline-ebook-upload\":`true`,className:")
+      .replace(
+        "(0,N.jsxs)(`div`,{className:`space-y-1.5`,children:[(0,N.jsx)(G,{htmlFor:`b-ebook`,children:`Ebook download URL`}),(0,N.jsx)(pl,{id:`b-ebook`,type:`url`,value:r.ebookUrl,onChange:l(`ebookUrl`),placeholder:`https://…/book.pdf`})]})",
+        "(0,N.jsx)(`p`,{className:`rounded-md border border-gold/20 bg-gold/5 px-3 py-2 text-xs text-muted-foreground`,children:`After saving this listing, use Upload / manage PDFs in the Bookstore tab to attach the private PDF file. Do not paste a public download link.`})"
+      )
     res.send(appBundle)
   } catch {
     next()

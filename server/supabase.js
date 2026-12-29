@@ -1,4 +1,5 @@
 import "./env.js"
+import { createHash, randomBytes } from "node:crypto"
 
 const SUPABASE_URL = process.env.SUPABASE_URL?.trim().replace(/\/$/, "")
 const configuredAnonKey = process.env.SUPABASE_ANON_KEY?.trim()
@@ -141,15 +142,46 @@ export async function removeEbook(objectPath) {
   })
 }
 
-export async function createEbookDownloadUrl(objectPath) {
+export async function createEbookDownloadUrl(objectPath, expiresIn = Number(process.env.EBOOK_SIGNED_URL_TTL_SECONDS || 120)) {
   if (!objectPath) throw new Error("No ebook has been uploaded for this book.")
   const result = await request(`/storage/v1/object/sign/${encodeURIComponent(EBOOK_BUCKET)}/${objectPath.split("/").map(encodeURIComponent).join("/")}`, {
     method: "POST",
-    body: { expiresIn: Number(process.env.EBOOK_LINK_TTL_SECONDS || 604800), download: true },
+    body: { expiresIn },
   })
   const signedPath = result?.signedURL || result?.signedUrl
   if (!signedPath) throw new Error("Supabase did not return an ebook download link.")
-  return signedPath.startsWith("http") ? signedPath : `${SUPABASE_URL}/storage/v1${signedPath}`
+  const signedUrl = new URL(signedPath.startsWith("http") ? signedPath : `${SUPABASE_URL}/storage/v1${signedPath}`)
+  signedUrl.searchParams.set("download", objectPath.split("/").pop() || "ebook.pdf")
+  return signedUrl.toString()
+}
+
+export async function createOneTimeEbookDownloadToken(orderId, objectPath) {
+  if (!orderId || !objectPath) throw new Error("An order and uploaded ebook are required to create a download link.")
+  const token = randomBytes(32).toString("base64url")
+  const tokenHash = createHash("sha256").update(token).digest("hex")
+  const expiresAt = new Date(Date.now() + Number(process.env.EBOOK_LINK_TTL_SECONDS || 604800) * 1000).toISOString()
+
+  await request(`/rest/v1/ebook_download_tokens?order_id=eq.${encodeURIComponent(orderId)}&redeemed_at=is.null`, {
+    method: "PATCH",
+    body: { redeemed_at: new Date().toISOString() },
+    headers: { Prefer: "return=minimal" },
+  })
+  await request("/rest/v1/ebook_download_tokens", {
+    method: "POST",
+    body: { token_hash: tokenHash, order_id: orderId, storage_path: objectPath, expires_at: expiresAt },
+    headers: { Prefer: "return=minimal" },
+  })
+  return token
+}
+
+export async function redeemOneTimeEbookDownloadToken(token) {
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(token || "")) return null
+  const tokenHash = createHash("sha256").update(token).digest("hex")
+  const result = await request("/rest/v1/rpc/redeem_ebook_download", {
+    method: "POST",
+    body: { p_token_hash: tokenHash },
+  })
+  return typeof result === "string" && result ? result : null
 }
 
 export async function listRecords(collection) {
