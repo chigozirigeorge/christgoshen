@@ -37,6 +37,23 @@ const DIST_DIR = path.resolve(__dirname, "../dist")
 
 const app = express()
 app.use(cors())
+app.put("/api/bookstore/books/:id/cover", express.raw({ limit: "4mb" }), requireAuth, async (req, res) => {
+  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
+  const contentType = req.get("content-type")?.split(";")[0].trim().toLowerCase()
+  if (!["image/jpeg", "image/png", "image/webp"].includes(contentType) || !Buffer.isBuffer(req.body) || req.body.length < 8) {
+    return res.status(400).json({ error: "Upload a JPG, PNG, or WebP cover image." })
+  }
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+  try {
+    const stored = await uploadBookCover(book.id, req.get("x-file-name") || "cover.jpg", req.body, contentType)
+    if (book.coverPath) await removeBookCover(book.coverPath)
+    const updated = await update("books", book.id, { coverUrl: stored.url, coverPath: stored.path, coverFilename: stored.filename })
+    res.json(publicBook(updated))
+  } catch (error) {
+    res.status(502).json({ error: error.message })
+  }
+})
 app.put("/api/bookstore/books/:id/ebook", express.raw({ type: "application/pdf", limit: "50mb" }))
 app.post("/api/paystack/webhook", express.raw({ type: "application/json", limit: "1mb" }), async (req, res) => {
   const signature = req.get("x-paystack-signature")
@@ -399,6 +416,20 @@ app.put("/api/bookstore/books/:id/ebook", requireAuth, async (req, res) => {
     }
     const updated = await update("books", book.id, { ebookPath: stored.path, ebookFilename: stored.filename, ebookUrl: "" })
     res.json(publicBook(updated))
+  } catch (error) {
+    res.status(502).json({ error: error.message })
+  }
+})
+
+app.delete("/api/bookstore/books/:id/cover", requireAuth, async (req, res) => {
+  if (!(await confirmAdminPassword(req, res))) return
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+  if (!book.coverPath && !book.coverUrl) return res.status(404).json({ error: "This book has no uploaded cover." })
+  try {
+    if (book.coverPath) await removeBookCover(book.coverPath)
+    await update("books", book.id, { coverUrl: "", coverPath: "", coverFilename: "" })
+    res.status(204).end()
   } catch (error) {
     res.status(502).json({ error: error.message })
   }
