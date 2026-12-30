@@ -10,6 +10,8 @@ import { getPaystackMode, initializePaystack, verifyPaystack, isPaystackEnabled,
 import {
   createEbookDownloadUrl,
   createOneTimeEbookDownloadToken,
+  createSignedBookCoverUpload,
+  createSignedEbookUpload,
   getAllowedAdminEmails,
   getSupabaseConfigStatus,
   hasSupabaseSettings,
@@ -19,8 +21,8 @@ import {
   redeemOneTimeEbookDownloadToken,
   refreshAdminSession,
   signInAdmin,
-  uploadBookCover,
-  uploadEbook,
+  verifyEbookUpload,
+  verifyBookCoverUpload,
   verifyAdminToken,
 } from "./supabase.js"
 import {
@@ -37,24 +39,6 @@ const DIST_DIR = path.resolve(__dirname, "../dist")
 
 const app = express()
 app.use(cors())
-app.put("/api/bookstore/books/:id/cover", express.raw({ limit: "4mb" }), requireAuth, async (req, res) => {
-  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
-  const contentType = req.get("content-type")?.split(";")[0].trim().toLowerCase()
-  if (!["image/jpeg", "image/png", "image/webp"].includes(contentType) || !Buffer.isBuffer(req.body) || req.body.length < 8) {
-    return res.status(400).json({ error: "Upload a JPG, PNG, or WebP cover image." })
-  }
-  const book = await findById("books", req.params.id)
-  if (!book) return res.status(404).json({ error: "Book not found." })
-  try {
-    const stored = await uploadBookCover(book.id, req.get("x-file-name") || "cover.jpg", req.body, contentType)
-    if (book.coverPath) await removeBookCover(book.coverPath)
-    const updated = await update("books", book.id, { coverUrl: stored.url, coverPath: stored.path, coverFilename: stored.filename })
-    res.json(publicBook(updated))
-  } catch (error) {
-    res.status(502).json({ error: error.message })
-  }
-})
-app.put("/api/bookstore/books/:id/ebook", express.raw({ type: "application/pdf", limit: "50mb" }))
 app.post("/api/paystack/webhook", express.raw({ type: "application/json", limit: "1mb" }), async (req, res) => {
   const signature = req.get("x-paystack-signature")
   if (!isValidPaystackWebhook(req.body, signature)) {
@@ -401,23 +385,119 @@ app.post("/api/bookstore/books", requireAuth, async (req, res) => {
   res.status(201).json(publicBook(item))
 })
 
-app.put("/api/bookstore/books/:id/ebook", requireAuth, async (req, res) => {
+const MAX_BOOK_COVER_BYTES = Number(process.env.BOOK_COVER_MAX_UPLOAD_BYTES || 10485760)
+const ALLOWED_COVER_TYPES = new Set(["image/jpeg", "image/png", "image/webp"])
+
+app.post("/api/bookstore/books/:id/cover/upload-session", requireAuth, async (req, res) => {
   if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
-  if (!req.is("application/pdf") || !Buffer.isBuffer(req.body) || req.body.length < 5 || req.body.subarray(0, 5).toString() !== "%PDF-") {
-    return res.status(400).json({ error: "Upload a non-empty PDF file." })
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+
+  const filename = typeof req.body?.filename === "string" ? req.body.filename : "cover.jpg"
+  const contentType = typeof req.body?.contentType === "string" ? req.body.contentType.toLowerCase() : ""
+  const size = Number(req.body?.size)
+  if (!ALLOWED_COVER_TYPES.has(contentType)) return res.status(400).json({ error: "Choose a JPG, PNG, or WebP cover image." })
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_BOOK_COVER_BYTES) {
+    return res.status(413).json({ error: `Cover image must be smaller than ${Math.floor(MAX_BOOK_COVER_BYTES / 1048576)} MB.` })
   }
+
+  try {
+    res.json(await createSignedBookCoverUpload(book.id, filename, contentType))
+  } catch (error) {
+    res.status(502).json({ error: error.message })
+  }
+})
+
+app.post("/api/bookstore/books/:id/cover/complete", requireAuth, async (req, res) => {
+  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+  const objectPath = typeof req.body?.path === "string" ? req.body.path : ""
+  if (!objectPath.startsWith(`${book.id}/`) || objectPath.includes("..")) {
+    return res.status(400).json({ error: "Invalid cover upload path." })
+  }
+
+  try {
+    const metadata = await verifyBookCoverUpload(objectPath)
+    const contentType = metadata?.metadata?.mimetype || metadata?.metadata?.contentType || metadata?.mimetype || metadata?.contentType
+    const size = Number(metadata?.metadata?.size || metadata?.size || 0)
+    if (contentType && !ALLOWED_COVER_TYPES.has(contentType)) {
+      await removeBookCover(objectPath)
+      return res.status(400).json({ error: "Uploaded file is not a supported cover image." })
+    }
+    if (size > MAX_BOOK_COVER_BYTES) {
+      await removeBookCover(objectPath)
+      return res.status(413).json({ error: "The cover image exceeds the configured file size limit." })
+    }
+
+    const publicUrl = `${process.env.SUPABASE_URL.replace(/\/$/, "")}/storage/v1/object/public/${encodeURIComponent(process.env.SUPABASE_COVER_BUCKET || "book-covers")}/${objectPath.split("/").map(encodeURIComponent).join("/")}`
+    const previousPath = book.coverPath
+    const filename = objectPath.split("/").at(-1)?.replace(/^\d+-[a-f0-9]+-/, "") || "cover.jpg"
+    const updated = await update("books", book.id, { coverUrl: publicUrl, coverPath: objectPath, coverFilename: filename })
+    if (previousPath && previousPath !== objectPath) {
+      try { await removeBookCover(previousPath) } catch (error) { console.error("Could not remove previous cover object:", error.message) }
+    }
+    res.json(publicBook(updated))
+  } catch (error) {
+    res.status(502).json({ error: `Could not verify the cover image in Supabase: ${error.message}` })
+  }
+})
+
+const MAX_EBOOK_UPLOAD_BYTES = Number(process.env.EBOOK_MAX_UPLOAD_BYTES || 524288000)
+
+app.post("/api/bookstore/books/:id/ebook/upload-session", requireAuth, async (req, res) => {
+  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
   const book = await findById("books", req.params.id)
   if (!book) return res.status(404).json({ error: "Book not found." })
   if (book.format === "physical") return res.status(409).json({ error: "This listing is print-only and cannot have an ebook PDF." })
+
+  const filename = typeof req.body?.filename === "string" ? req.body.filename : "ebook.pdf"
+  const size = Number(req.body?.size)
+  if (!filename.toLowerCase().endsWith(".pdf")) return res.status(400).json({ error: "Choose a PDF file." })
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_EBOOK_UPLOAD_BYTES) {
+    return res.status(413).json({ error: `PDF must be between 1 byte and ${Math.floor(MAX_EBOOK_UPLOAD_BYTES / 1048576)} MB.` })
+  }
+
   try {
-    const stored = await uploadEbook(book.id, req.get("x-file-name") || `${book.id}.pdf`, req.body)
-    if (book.ebookPath && book.ebookPath !== stored.path) {
-      await removeEbook(book.ebookPath)
-    }
-    const updated = await update("books", book.id, { ebookPath: stored.path, ebookFilename: stored.filename, ebookUrl: "" })
-    res.json(publicBook(updated))
+    res.json(await createSignedEbookUpload(book.id, filename))
   } catch (error) {
     res.status(502).json({ error: error.message })
+  }
+})
+
+app.post("/api/bookstore/books/:id/ebook/complete", requireAuth, async (req, res) => {
+  if (!isSupabaseConfigured()) return res.status(503).json({ error: "Supabase storage is not configured." })
+  const book = await findById("books", req.params.id)
+  if (!book) return res.status(404).json({ error: "Book not found." })
+  if (book.format === "physical") return res.status(409).json({ error: "This listing is print-only." })
+
+  const objectPath = typeof req.body?.path === "string" ? req.body.path : ""
+  if (!objectPath.startsWith(`${book.id}/`) || objectPath.includes("..")) {
+    return res.status(400).json({ error: "Invalid ebook upload path." })
+  }
+
+  try {
+    const metadata = await verifyEbookUpload(objectPath)
+    const contentType = metadata?.metadata?.mimetype || metadata?.metadata?.contentType || metadata?.mimetype || metadata?.contentType
+    const size = Number(metadata?.metadata?.size || metadata?.size || 0)
+    if (contentType && contentType !== "application/pdf") {
+      await removeEbook(objectPath)
+      return res.status(400).json({ error: "Uploaded file is not a PDF." })
+    }
+    if (size > MAX_EBOOK_UPLOAD_BYTES) {
+      await removeEbook(objectPath)
+      return res.status(413).json({ error: "The uploaded PDF exceeds the configured file size limit." })
+    }
+
+    const previousPath = book.ebookPath
+    const filename = objectPath.split("/").at(-1)?.replace(/^\d+-[a-f0-9]+-/, "") || "ebook.pdf"
+    const updated = await update("books", book.id, { ebookPath: objectPath, ebookFilename: filename, ebookUrl: "" })
+    if (previousPath && previousPath !== objectPath) {
+      try { await removeEbook(previousPath) } catch (error) { console.error("Could not remove previous ebook object:", error.message) }
+    }
+    res.json(publicBook(updated))
+  } catch (error) {
+    res.status(502).json({ error: `Could not verify the uploaded PDF in Supabase: ${error.message}` })
   }
 })
 

@@ -239,3 +239,49 @@ export async function removeBookCover(objectPath) {
     body: { prefixes: [objectPath] },
   })
 }
+
+export async function createSignedEbookUpload(bookId, filename) {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || "ebook.pdf"
+  const objectPath = `${bookId}/${Date.now()}-${randomBytes(6).toString("hex")}-${safeName}`
+  const encodedPath = objectPath.split("/").map(encodeURIComponent).join("/")
+  const result = await request(`/storage/v1/object/upload/sign/${encodeURIComponent(EBOOK_BUCKET)}/${encodedPath}`, {
+    method: "POST",
+    body: { upsert: false },
+  })
+  const signedPath = result?.signedURL || result?.signedUrl || result?.url
+  if (!signedPath) throw new Error("Supabase did not return a signed ebook upload URL.")
+  const signedUrl = signedPath.startsWith("http")
+    ? signedPath
+    : `${SUPABASE_URL}/storage/v1${signedPath.startsWith("/") ? signedPath : `/${signedPath}`}`
+  return { path: objectPath, filename: safeName, signedUrl }
+}
+
+export async function verifyEbookUpload(objectPath) {
+  if (!objectPath) throw new Error("Ebook upload path is required.")
+  const encodedPath = objectPath.split("/").map(encodeURIComponent).join("/")
+  return request(`/storage/v1/object/info/${encodeURIComponent(EBOOK_BUCKET)}/${encodedPath}`)
+}
+
+export async function createSignedBookCoverUpload(bookId, filename, contentType) {
+  const extension = contentType === "image/jpeg" ? ".jpg" : contentType === "image/png" ? ".png" : ".webp"
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || `cover${extension}`
+  const objectPath = `${bookId}/${Date.now()}-${randomBytes(6).toString("hex")}-${safeName}`
+  const encodedPath = objectPath.split("/").map(encodeURIComponent).join("/")
+  const result = await request(`/storage/v1/object/upload/sign/${encodeURIComponent(COVER_BUCKET)}/${encodedPath}`, {
+    method: "POST",
+    body: { upsert: false },
+  })
+  const signedPath = result?.signedURL || result?.signedUrl || result?.url
+  if (!signedPath) throw new Error("Supabase did not return a signed cover upload URL.")
+  const signedUrl = signedPath.startsWith("http")
+    ? signedPath
+    : `${SUPABASE_URL}/storage/v1${signedPath.startsWith("/") ? signedPath : `/${signedPath}`}`
+  const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${encodeURIComponent(COVER_BUCKET)}/${encodedPath}`
+  return { path: objectPath, filename: safeName, contentType, signedUrl, publicUrl }
+}
+
+export async function verifyBookCoverUpload(objectPath) {
+  if (!objectPath) throw new Error("Cover upload path is required.")
+  const encodedPath = objectPath.split("/").map(encodeURIComponent).join("/")
+  return request(`/storage/v1/object/info/${encodeURIComponent(COVER_BUCKET)}/${encodedPath}`)
+}

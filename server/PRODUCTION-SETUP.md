@@ -14,7 +14,7 @@ Do not send payment keys, SMTP passwords, or Supabase Secret keys in chat. Enter
 
 ## 1. Configure Supabase
 
-1. In Supabase, open **SQL Editor**, paste and run the current `supabase-setup.sql`. It creates the private ebook bucket, order tables, and one-time download token table/function. Re-run it after pulling updates so the token table/function exists.
+1. In Supabase, open **SQL Editor**, paste and run the current `supabase-setup.sql`. It creates the private ebook bucket, order tables, and one-time download token table/function. Re-run it after pulling updates so the token table/function exists and the ebook bucket allows the configured direct-upload size.
 2. In **Authentication → Users**, invite/create an admin user with an email and password.
 	- Creating the Auth user is separate from the storefront's customer accounts. There is no customer registration flow in this site; the admin user is only for managing books.
 3. Copy `.env.example` to `.env` in this folder and fill in the project URL, anon/publishable key, server-only service-role key, and the admin user's exact email in `ADMIN_EMAILS`.
@@ -33,7 +33,7 @@ The API readiness endpoint reports missing categories without returning credenti
 
 ## 3. Start and upload books
 
-Run `npm start` from this folder, then open the website at `http://localhost:4173`. Sign in at `/admin`, open **Bookstore**, and create the book listing without a download URL. Use **Upload / manage PDFs** in that same Bookstore tab to select the PDF; this opens an inline upload panel and does not leave `/admin`. To replace a PDF later, choose **Replace PDF** there. Uploads are restricted to PDF files and stored in the private `ebooks` bucket. After verified payment, the buyer receives a unique single-use link. Redeeming it atomically consumes the token and redirects to a 120-second signed URL for the private PDF. The public **Giving** navigation item opens the Paystack giving form; it records donations separately from bookstore orders and verifies payment server-side.
+Run `npm start` from this folder, then open the website at `http://localhost:4173`. Sign in at `/admin`, open **Bookstore**, and create the book listing without a download URL. Use **Upload / manage PDFs** in that same Bookstore tab to select the PDF; this opens an inline upload panel and does not leave `/admin`. PDF bytes go directly from the browser to a short-lived signed Supabase Storage upload URL, bypassing Vercel's request-body limit; the app server verifies the stored object before attaching it to the book. The default application limit and bucket setting are 500 MiB (`EBOOK_MAX_UPLOAD_BYTES=524288000`), but Supabase project/plan limits can be lower and must also allow the desired size. To replace a PDF later, choose **Replace PDF** there. Files remain in the private `ebooks` bucket. After verified Paystack payment, the buyer receives a unique single-use link. Redeeming it atomically consumes the token and redirects to a 120-second signed URL for the private PDF.
 
 After uploading, verify `/api/bookstore/books` reports `hasEbook: true` for that book. Make a real low-value end-to-end payment test before advertising sales.
 

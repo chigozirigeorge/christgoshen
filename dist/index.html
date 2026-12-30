@@ -87,7 +87,7 @@
             showMessage("Create an ebook listing first, then reopen this uploader.")
             return
           }
-          showMessage("Choose a PDF for the book. Uploading a new file replaces the current ebook file.")
+          showMessage("Choose a PDF for the book. Files upload directly to private Supabase Storage; replacing an ebook swaps the stored PDF after upload completes.")
           for (const book of eligibleBooks) {
             const row = document.createElement("div")
             row.className = "ebook-upload-row"
@@ -115,15 +115,44 @@
                 return
               }
               upload.disabled = true
-              upload.textContent = "Uploading…"
+              upload.textContent = "Preparing secure upload…"
               try {
-                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/ebook`, {
-                  method: "PUT",
-                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "application/pdf", "X-File-Name": file.name },
-                  body: file,
+                const authorization = { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}` }
+                const sessionResponse = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/ebook/upload-session`, {
+                  method: "POST",
+                  headers: { ...authorization, "Content-Type": "application/json" },
+                  body: JSON.stringify({ filename: file.name, size: file.size }),
                 })
-                const data = await result.json().catch(() => ({}))
-                if (!result.ok) throw new Error(data.error || `Upload failed (${result.status}).`)
+                const session = await sessionResponse.json().catch(() => ({}))
+                if (!sessionResponse.ok) throw new Error(session.error || `Could not prepare upload (${sessionResponse.status}).`)
+                upload.textContent = "Uploading 0%…"
+                await new Promise((resolve, reject) => {
+                  const xhr = new XMLHttpRequest()
+                  xhr.open("PUT", session.signedUrl)
+                  xhr.setRequestHeader("Content-Type", "application/pdf")
+                  xhr.upload.addEventListener("progress", (progress) => {
+                    if (!progress.lengthComputable) return
+                    const percent = Math.round(progress.loaded / progress.total * 100)
+                    upload.textContent = `Uploading ${percent}%…`
+                    showMessage(`Uploading ${file.name} directly to private Supabase Storage (${percent}%).`)
+                  })
+                  xhr.addEventListener("load", () => {
+                    if (xhr.status >= 200 && xhr.status < 300) resolve()
+                    else reject(new Error(`Supabase upload failed (${xhr.status}): ${xhr.responseText || "Check the Storage bucket size limit and CORS settings."}`))
+                  })
+                  xhr.addEventListener("error", () => reject(new Error("Direct upload to Supabase failed. Check network access and the Supabase Storage bucket configuration.")))
+                  xhr.addEventListener("abort", () => reject(new Error("Upload was cancelled.")))
+                  xhr.send(file)
+                })
+
+                upload.textContent = "Verifying PDF…"
+                const completeResponse = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/ebook/complete`, {
+                  method: "POST",
+                  headers: { ...authorization, "Content-Type": "application/json" },
+                  body: JSON.stringify({ path: session.path }),
+                })
+                const data = await completeResponse.json().catch(() => ({}))
+                if (!completeResponse.ok) throw new Error(data.error || `Upload verification failed (${completeResponse.status}).`)
                 showMessage(`PDF uploaded for “${book.title}”. Ebook checkout is now available.`, "success")
                 input.value = ""
                 meta.textContent = `${book.author || "No author"} · ₦${Number(book.price).toLocaleString("en-NG")} · PDF uploaded`
@@ -181,16 +210,45 @@
                 return
               }
               coverUpload.disabled = true
-              coverUpload.textContent = "Compressing and uploading cover…"
+              coverUpload.textContent = "Preparing secure cover upload…"
               try {
                 const compressed = await compressCoverImage(file)
-                const result = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover`, {
-                  method: "PUT",
-                  headers: { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}`, "Content-Type": "image/jpeg", "X-File-Name": compressed.filename },
-                  body: compressed.blob,
+                const authorization = { Authorization: `Bearer ${localStorage.getItem("cg_admin_token") || ""}` }
+                const sessionResponse = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover/upload-session`, {
+                  method: "POST",
+                  headers: { ...authorization, "Content-Type": "application/json" },
+                  body: JSON.stringify({ filename: compressed.filename, contentType: "image/jpeg", size: compressed.blob.size }),
                 })
-                const data = await result.json().catch(() => ({}))
-                if (!result.ok) throw new Error(data.error || `Cover upload failed (${result.status}).`)
+                const session = await sessionResponse.json().catch(() => ({}))
+                if (!sessionResponse.ok) throw new Error(session.error || `Could not prepare cover upload (${sessionResponse.status}).`)
+                coverUpload.textContent = "Uploading cover 0%…"
+                await new Promise((resolve, reject) => {
+                  const xhr = new XMLHttpRequest()
+                  xhr.open("PUT", session.signedUrl)
+                  xhr.setRequestHeader("Content-Type", "image/jpeg")
+                  xhr.upload.addEventListener("progress", (progress) => {
+                    if (!progress.lengthComputable) return
+                    const percent = Math.round(progress.loaded / progress.total * 100)
+                    coverUpload.textContent = `Uploading cover ${percent}%…`
+                    showMessage(`Uploading the compressed cover directly to Supabase (${percent}%).`)
+                  })
+                  xhr.addEventListener("load", () => {
+                    if (xhr.status >= 200 && xhr.status < 300) resolve()
+                    else reject(new Error(`Supabase cover upload failed (${xhr.status}): ${xhr.responseText || "Check the cover bucket configuration and CORS settings."}`))
+                  })
+                  xhr.addEventListener("error", () => reject(new Error("Direct cover upload to Supabase failed. Check network access and the Supabase Storage bucket configuration.")))
+                  xhr.addEventListener("abort", () => reject(new Error("Cover upload was cancelled.")))
+                  xhr.send(compressed.blob)
+                })
+
+                coverUpload.textContent = "Verifying cover…"
+                const completeResponse = await fetch(`/api/bookstore/books/${encodeURIComponent(book.id)}/cover/complete`, {
+                  method: "POST",
+                  headers: { ...authorization, "Content-Type": "application/json" },
+                  body: JSON.stringify({ path: session.path }),
+                })
+                const data = await completeResponse.json().catch(() => ({}))
+                if (!completeResponse.ok) throw new Error(data.error || `Cover verification failed (${completeResponse.status}).`)
                 showMessage(`Cover uploaded for “${book.title}”. It will display on the storefront only.`, "success")
                 coverInput.value = ""
                 book.hasCover = true
@@ -262,6 +320,98 @@
           showMessage(error.message, "error")
         }
       }, true)
+    </script>
+    <script>
+      (() => {
+        const links = [
+          ["/", "Home"],
+          ["/about", "About"],
+          ["/sermons", "Sermons"],
+          ["/gallery", "Gallery"],
+          ["/bookstore", "Bookstore"],
+          ["/giving", "Giving"],
+          ["/live", "Watch live"],
+          ["/admin/login", "Admin"]
+        ]
+
+        const style = document.createElement("style")
+        style.textContent = `
+          .cg-nav-shell{position:relative}
+          .cg-mobile-menu-toggle{display:none!important;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:0 12px;border:1px solid #1e3a8a;border-radius:8px;background:#010124;color:#f4f4f5;font:500 14px Inter,system-ui,sans-serif;cursor:pointer}
+          .cg-mobile-menu-toggle:focus-visible,.cg-mobile-menu-link:focus-visible{outline:2px solid #eab308;outline-offset:2px}
+          .cg-mobile-menu-panel{display:none;position:absolute;z-index:80;top:calc(100% + 8px);left:0;right:0;padding:8px;background:#010124;border:1px solid #1e3a8a;border-radius:12px;box-shadow:0 18px 48px #0009}
+          .cg-mobile-menu-panel[data-open="true"]{display:grid;gap:4px}
+          .cg-mobile-menu-link{display:block;padding:12px 14px;border-radius:8px;color:#e5e7eb;text-decoration:none;font:500 15px Inter,system-ui,sans-serif}
+          .cg-mobile-menu-link:hover,.cg-mobile-menu-link[aria-current="page"]{background:#0f172a;color:#eab308}
+          @media(max-width:639px){.cg-mobile-menu-toggle{display:inline-flex!important}.cg-nav-shell>div:last-of-type>a:last-child{display:none!important}}
+        `
+        document.head.append(style)
+
+        function installMobileMenu() {
+          const primaryNav = document.querySelector('#root header nav[aria-label="Primary"]')
+          if (!primaryNav) return
+          const shell = primaryNav.parentElement
+          const actions = primaryNav.nextElementSibling
+          if (!shell || !actions || shell.querySelector(".cg-mobile-menu-toggle")) return
+
+          shell.classList.add("cg-nav-shell")
+          const menuId = "cg-mobile-primary-menu"
+          const toggle = document.createElement("button")
+          toggle.type = "button"
+          toggle.className = "cg-mobile-menu-toggle"
+          toggle.setAttribute("aria-label", "Open site menu")
+          toggle.setAttribute("aria-expanded", "false")
+          toggle.setAttribute("aria-controls", menuId)
+          toggle.innerHTML = '<span aria-hidden="true" style="font-size:20px;line-height:1">☰</span><span>Menu</span>'
+
+          const menu = document.createElement("nav")
+          menu.id = menuId
+          menu.className = "cg-mobile-menu-panel"
+          menu.setAttribute("aria-label", "Mobile primary")
+          menu.dataset.open = "false"
+          for (const [href, label] of links) {
+            const link = document.createElement("a")
+            link.className = "cg-mobile-menu-link"
+            link.href = href
+            link.textContent = label
+            if (location.pathname.replace(/\/$/, "") === href && href !== "/") link.setAttribute("aria-current", "page")
+            if (href === "/" && location.pathname === "/") link.setAttribute("aria-current", "page")
+            link.addEventListener("click", closeMenu)
+            menu.append(link)
+          }
+
+          function closeMenu() {
+            menu.dataset.open = "false"
+            toggle.setAttribute("aria-expanded", "false")
+            toggle.setAttribute("aria-label", "Open site menu")
+          }
+
+          toggle.addEventListener("click", () => {
+            const opening = menu.dataset.open !== "true"
+            menu.dataset.open = String(opening)
+            toggle.setAttribute("aria-expanded", String(opening))
+            toggle.setAttribute("aria-label", opening ? "Close site menu" : "Open site menu")
+            if (opening) menu.querySelector("a")?.focus()
+          })
+          document.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && menu.dataset.open === "true") {
+              closeMenu()
+              toggle.focus()
+            }
+          })
+          document.addEventListener("pointerdown", (event) => {
+            if (menu.dataset.open === "true" && !shell.contains(event.target)) closeMenu()
+          })
+          window.matchMedia("(min-width: 640px)").addEventListener("change", closeMenu)
+
+          actions.insertBefore(toggle, actions.firstChild)
+          shell.append(menu)
+        }
+
+        const observer = new MutationObserver(installMobileMenu)
+        observer.observe(document.getElementById("root"), { childList: true, subtree: true })
+        installMobileMenu()
+      })()
     </script>
   </body>
 </html>
