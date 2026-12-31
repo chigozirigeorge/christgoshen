@@ -770,6 +770,7 @@ app.get("/assets/:filename", (req, res, next) => {
       .replace("https://web.facebook.com/christ.goshen.7/", "https://web.facebook.com/christgoshencityassembly/")
       .replace("children:`Admin`", "children:`Login`")
       .replace("label:`Admin portal`", "label:`Login`")
+      .replace("For now, please use the same bank and online giving details currently communicated on the main Christ Goshen platforms. This page can be wired to your preferred payment gateway (Flutterwave, Paystack, etc.) when credentials are ready.", "Account number: 3840033268 | Ecobank | Account name: Christ Goshen City Assembly")
     res.send(appBundle)
   } catch {
     next()
