@@ -1,0 +1,13 @@
+# Christ Goshen City Assembly
+User-agent: *
+Allow: /
+
+Disallow: /admin
+Disallow: /admin-ebooks
+Disallow: /admin/login
+Disallow: /download/
+Disallow: /bookstore/success
+Disallow: /giving/success
+Disallow: /api/
+
+Sitemap: https://www.christgoshen.org/sitemap.xml

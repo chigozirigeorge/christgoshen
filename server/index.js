@@ -767,10 +767,20 @@ app.get("/assets/:filename", (req, res, next) => {
         "(0,N.jsxs)(`div`,{className:`space-y-1.5`,children:[(0,N.jsx)(G,{htmlFor:`b-ebook`,children:`Ebook download URL`}),(0,N.jsx)(pl,{id:`b-ebook`,type:`url`,value:r.ebookUrl,onChange:l(`ebookUrl`),placeholder:`https://…/book.pdf`})]})",
         "(0,N.jsx)(`p`,{className:`rounded-md border border-gold/20 bg-gold/5 px-3 py-2 text-xs text-muted-foreground`,children:`After saving this listing, use Upload / manage PDFs in the Bookstore tab to attach the private PDF file. Do not paste a public download link.`})"
       )
+      .replace("https://web.facebook.com/christ.goshen.7/", "https://web.facebook.com/christgoshencityassembly/")
+      .replace("children:`Admin`", "children:`Login`")
+      .replace("label:`Admin portal`", "label:`Login`")
     res.send(appBundle)
   } catch {
     next()
   }
+})
+
+app.use((req, res, next) => {
+  const pathname = req.path.replace(/\/$/, "")
+  const privatePath = pathname === "/admin" || pathname.startsWith("/admin/") || pathname.startsWith("/download/") || pathname === "/giving/success" || pathname === "/bookstore/success"
+  if (privatePath) res.set("X-Robots-Tag", "noindex, nofollow, noarchive")
+  next()
 })
 
 app.use(express.static(DIST_DIR))
